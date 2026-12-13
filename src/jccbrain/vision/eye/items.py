@@ -181,9 +181,17 @@ def _rect(x, y, size) -> tuple[int, int, int, int]:
     return math.floor(x), math.floor(y), math.ceil(x + size), math.ceil(y + size)
 
 
+# 装备栏实测（1774×1136，安卓/模拟器）：
+#   第一格图标左上 (18, 100)，格子 64px，行距 74px。
+# 原值 .0113/.1144/.0592/.052 是 macOS PlayCover 量出来的，在模拟器上整体偏右下 ~20px，
+# 导致正确图标只匹配到 0.26~0.71（阈值 0.60），装备全变成 ?iN。
+ITEM_X, ITEM_Y0, ITEM_STEP, ITEM_SIZE = .01015, .08803, .06514, .05634
+
+
 def bench_slots(image: np.ndarray) -> list[tuple[int, int, int, int]]:
     h, w = image.shape[:2]
-    return [r for i in range(10) if (r := _rect(.0113 * w, (.1144 + i * .0592) * h, .052 * h))[3] < .8 * h]
+    return [r for i in range(10)
+            if (r := _rect(ITEM_X * w, (ITEM_Y0 + i * ITEM_STEP) * h, ITEM_SIZE * h))[3] < .8 * h]
 
 
 def _gold_pixels(patch):

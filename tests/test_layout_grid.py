@@ -32,7 +32,9 @@ def test_custom_calibration_has_priority_on_load(tmp_path):
 
 
 def test_fitted_default_keeps_uncalibrated_semantics_and_perspective(tmp_path):
-    layout = Layout.load(tmp_path / 'missing.json')
+    # 默认基准随平台变（Windows 走 pc_16_9），这里要的是 PlayCover 那套拟合值。
+    layout = Layout.load(tmp_path / 'missing.json', profile='mac_playcover')
+    assert layout.profile == 'mac_playcover'
     assert not layout.board_calibrated
     steps = [layout.hex_center(r, 2)[0] - layout.hex_center(r, 1)[0] for r in range(1, 5)]
     assert steps == sorted(steps) and steps[-1] / steps[0] == pytest.approx(1.1704347826)

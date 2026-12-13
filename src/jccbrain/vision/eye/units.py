@@ -197,8 +197,48 @@ def hist_distance(a: np.ndarray | None, b: np.ndarray | None) -> float:
     return float(np.abs(a - b).sum())
 
 
+# ------------------------------------------------------------------ 棋子特征
+# 两条实现：macOS 用 Apple Vision 的 768 维特征向量；其他平台（Windows / 安卓模拟器）
+# 用 MobileNetV3-Small INT8 的嵌入。两者维度不同、不可混用，`Gallery.match` 靠
+# `fp.shape != v.shape` 天然隔离，所以切换平台只需要换特征来源。
+_EMBEDDER = None
+_EMBEDDER_TRIED = False
+
+
+def _embedder():
+    """惰性加载 Windows 用的 MobileNetV3 嵌入器；没有模型时返回 None。"""
+    global _EMBEDDER, _EMBEDDER_TRIED
+    if _EMBEDDER_TRIED:
+        return _EMBEDDER
+    _EMBEDDER_TRIED = True
+    try:
+        from jccbrain.vision.eye.unit_embedder import UnitEmbedder, available_model
+
+        model = available_model()
+        if model is not None:
+            _EMBEDDER = UnitEmbedder(model)
+        else:
+            log.warning("没有棋子特征模型（%s），单位身份识别将不可用；"
+                        "跑 scripts/prepare_pc_embedder.py 生成", "mobilenet-v3-small.features.int8.onnx")
+    except Exception as e:  # noqa: BLE001 - 缺 onnxruntime / 模型损坏都不该炸整个识别
+        log.warning("棋子特征模型加载失败：%s", e)
+    return _EMBEDDER
+
+
 def feature_print(img: np.ndarray) -> np.ndarray | None:
-    """Apple Vision 图像特征向量（768 维单位向量）。"""
+    """棋子外观特征向量。macOS 走 Apple Vision（768 维），其他平台走 MobileNetV3。"""
+    import sys
+
+    if sys.platform != 'darwin':
+        emb = _embedder()
+        if emb is None:
+            return None
+        try:
+            return emb.extract(img)
+        except Exception as e:  # noqa: BLE001
+            log.debug("特征提取失败：%s", e)
+            return None
+
     import Vision
 
     from jccbrain.vision.eye.ocr import to_cgimage

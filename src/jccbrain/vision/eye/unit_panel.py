@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import sys
 import threading
 from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass, field
@@ -99,7 +100,8 @@ class PanelReader:
         # A single isolated decimal token; no permissive extraction from unrelated text.
         costs = {int(compact(l.text)) for l in lines[2] if compact(l.text).isascii()
                  and compact(l.text).isdecimal() and l.conf >= .5}
-        if not costs and getattr(engine, 'name', None) == 'rapid':
+        if not costs and getattr(engine, 'name', None) == 'rapid' and sys.platform == 'darwin':
+            # Vision 是 macOS 专有；Windows/安卓没有这个回退，缺费用就按未知处理。
             from .ocr import VisionOCR
             fallback = VisionOCR()
             fallback_lines = fallback.recognize_batch([fallback.prepare(crop(image, COST_REGION))],

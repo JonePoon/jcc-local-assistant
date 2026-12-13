@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import colorsys
 import json
+import logging
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 import cv2
 import numpy as np
+log = logging.getLogger(__name__)
 
 REGIONS_FILE = Path(__file__).with_name("regions.json")
 
@@ -42,7 +44,22 @@ class Region:
 
 @lru_cache(maxsize=4)
 def load_regions(path: str | None = None) -> dict[str, Region]:
+    """区域表。`var/regions.json` 存在时覆盖仓库里的原版。
+
+    原版是按 iOS PlayCover 拟合的；PC / 安卓模拟器这版 UI 的顶部栏、商店、等级位置都变了，
+    重标定的结果写 `var/regions.json`，不动仓库文件。
+    """
     raw = json.loads(Path(path or REGIONS_FILE).read_text(encoding="utf-8"))
+    if path is None:
+        from jccbrain.core import paths
+
+        overlay = paths.var_dir() / "regions.json"
+        if overlay.is_file():
+            try:
+                extra = json.loads(overlay.read_text(encoding="utf-8")).get("regions", {})
+                raw = {**raw, "regions": {**raw["regions"], **extra}}
+            except (OSError, ValueError) as e:
+                log.warning("var/regions.json 读取失败，用原版区域：%s", e)
     out = {}
     for name, r in raw["regions"].items():
         out[name] = Region(r["x"], r["y"], r["w"], r["h"], r.get("cols") or 1, r.get("rows") or 1,

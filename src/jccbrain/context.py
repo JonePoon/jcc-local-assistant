@@ -102,7 +102,8 @@ class AppContext:
 
     @cached_property
     def layout(self) -> Layout:
-        return Layout.load()
+        return Layout.load(profile=self.settings.actuator.profile,
+                           target=self.settings.actuator.target)
 
     @cached_property
     def locator(self) -> WindowLocator:
@@ -115,7 +116,9 @@ class AppContext:
     # 以下几个依赖设置，设置变更后调用 reset_runtime() 重建
     @cached_property
     def vision(self) -> VisionProvider:
-        return create_provider(self.settings.vision, self.db, self.settings.actuator.window_owner)
+        a = self.settings.actuator
+        return create_provider(self.settings.vision, self.db, a.window_owner,
+                               target=a.target, adb_path=a.adb_path, serial=a.serial)
 
     @cached_property
     def llm(self) -> LLMClient:
@@ -123,7 +126,7 @@ class AppContext:
 
     @cached_property
     def executor(self) -> Executor:
-        return create_executor(self.settings.actuator, self.layout, self.guard)
+        return create_executor(self.settings.actuator, self.layout, self.guard, self.locator)
 
     def reset_runtime(self) -> None:
         """设置改动后重建视觉/大模型/执行器。"""

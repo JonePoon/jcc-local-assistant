@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import logging
@@ -23,6 +22,11 @@ import uuid
 
 import cv2
 
+try:                     # Windows 没有 fcntl；锁降级为 msvcrt 或空实现
+    import fcntl
+except ImportError:      # pragma: no cover - 平台差异
+    fcntl = None
+
 from jccbrain.vision.eye.image import Region, crop, load_regions
 
 log = logging.getLogger(__name__)
@@ -35,6 +39,65 @@ ROIS = (('stage',Region(.25,0,.50,.10)), ('permanent',Region(.24,.22,.18,.10)),
         ('right',Region(.80,.09,.20,.62)))
 SESSION_RE = re.compile(r'session-[0-9a-f]{32}')
 FILE_RE = re.compile(r'(roi-[0-9a-f]{64}\.jpg|event-[0-9]{2}\.json)')
+
+
+_POSIX = os.name == 'posix'
+_O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+
+
+class _DirHandle:
+    """目录句柄：POSIX 是 fd（支持 dir_fd 防穿越），Windows 退化成路径 + symlink 校验。"""
+
+    __slots__ = ('fd', 'path')
+
+    def __init__(self, path):
+        path = Path(path)
+        if path.is_symlink():
+            raise OSError('diagnostic path is a symlink')
+        self.path = path
+        if _POSIX:
+            self.fd = os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | _O_NOFOLLOW)
+        else:
+            self.fd = None          # Windows 不用 fd，靠 self.path
+
+    def open_child(self, name: str, flags: int, mode: int = 0o600) -> int:
+        if _POSIX:
+            return os.open(name, flags | _O_NOFOLLOW, mode, dir_fd=self.fd)
+        target = self.path / name
+        if target.is_symlink():
+            raise OSError('diagnostic output is a symlink')
+        return os.open(target, flags, mode)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+def _lock_exclusive(lockfd: int) -> None:
+    """独占非阻塞加锁：POSIX 用 flock，Windows 用 msvcrt，都没有就跳过。
+
+    诊断写入是尽力而为的旁路，锁不到不该让识别流程失败。
+    """
+    if fcntl is not None:
+        fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    try:
+        import msvcrt
+        msvcrt.locking(lockfd, msvcrt.LK_NBLCK, 1)
+    except (ImportError, OSError):
+        pass
+
+
+def _unlock(lockfd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(lockfd, fcntl.LOCK_UN)
+        return
+    try:
+        import msvcrt
+        msvcrt.locking(lockfd, msvcrt.LK_UNLCK, 1)
+    except (ImportError, OSError):
+        pass
 
 
 def _json(value):
@@ -62,6 +125,7 @@ class EvidenceStore:
         self.files = {}
         self.complete = False
         self.fd = None
+        self.dir = None
 
     @staticmethod
     def _regular(path):
@@ -104,27 +168,29 @@ class EvidenceStore:
     def locked(self):
         if self.root.is_symlink():raise OSError('diagnostic root is a symlink')
         self.root.mkdir(parents=True,exist_ok=True)
-        rootfd = os.open(self.root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        rootdir = _DirHandle(self.root)
         lockfd = None
         try:
-            lockfd = os.open('.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600,dir_fd=rootfd)
-            if os.fstat(lockfd).st_nlink != 1:raise OSError('unsafe diagnostic lock')
-            fcntl.flock(lockfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            lockfd = rootdir.open_child('.lock', os.O_CREAT|os.O_RDWR)
+            if _POSIX and os.fstat(lockfd).st_nlink != 1:raise OSError('unsafe diagnostic lock')
+            _lock_exclusive(lockfd)
             marker = self.root/'format.json'
             if not marker.exists():
                 # Never claim ownership of an existing foreign directory.
                 if {p.name for p in self.root.iterdir()} != {'.lock'}:
                     raise OSError('unmarked foreign diagnostics directory')
-                fd=os.open('format.json',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=rootfd)
+                fd=rootdir.open_child('format.json', os.O_WRONLY|os.O_CREAT|os.O_EXCL)
                 with os.fdopen(fd,'wb') as stream:stream.write(_json({'format':FORMAT}))
             if self._regular(marker).st_size>1024 or json.loads(marker.read_text()).get('format')!=FORMAT:
                 raise OSError('foreign diagnostic root marker')
             yield
         finally:
             try:
-                if lockfd is not None:os.close(lockfd)
+                if lockfd is not None:
+                    _unlock(lockfd)
+                    os.close(lockfd)
             finally:
-                os.close(rootfd)
+                rootdir.close()
 
     def _manifest(self, files=None, complete=None):
         return _json(dict(format=FORMAT,session=self.session.name,
@@ -144,19 +210,21 @@ class EvidenceStore:
             raise OSError('insufficient diagnostic disk space')
         self.session=self.root/('session-'+uuid.uuid4().hex)
         self.session.mkdir()
-        self.fd=os.open(self.session,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        self.dir=_DirHandle(self.session);self.fd=self.dir.fd
         self.files={};self.complete=False
         try:self._put('manifest.json',self._manifest())
         except Exception:
-            os.close(self.fd);self.fd=None
+            if self.dir is not None:self.dir.close()
+            self.dir=self.fd=None
             raise
 
     def _put(self,name,data):
         if name!='manifest.json' and not FILE_RE.fullmatch(name):
             raise OSError('invalid diagnostic filename')
-        fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600,dir_fd=self.fd)
+        fd=self.dir.open_child(name, os.O_WRONLY|os.O_CREAT)
         with os.fdopen(fd,'wb') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or os.fstat(stream.fileno()).st_nlink!=1:
+            info=os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or (_POSIX and info.st_nlink!=1):
                 raise OSError('unsafe diagnostic output')
             os.ftruncate(stream.fileno(),0)
             stream.write(data)
@@ -181,7 +249,7 @@ class EvidenceStore:
                     self._put('manifest.json',self._manifest(complete=True))
                     self.complete=True
             finally:
-                os.close(self.fd);self.fd=None
+                self.dir.close();self.fd=None
 
 
 class AugmentDiagnostics:

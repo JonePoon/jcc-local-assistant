@@ -544,7 +544,11 @@ def test_vision_and_executor_checks_are_read_only(setup_api, monkeypatch):
     ctx.vision = SimpleNamespace(start=Mock(), read=lambda: model, stop=Mock())
     assert data(api.check_vision()) == {'summary': model.summary(), 'shop': [None] * 5}
     ctx.locator = SimpleNamespace(find=lambda _: None)
-    monkeypatch.setattr('jccbrain.actuator.executor.MacExecutor', lambda *args: SimpleNamespace(preflight=lambda: ['缺少权限']))
+    # check_executor 要检查的是本机原生执行器：Windows 是 WinExecutor，其他平台是 MacExecutor
+    import sys as _sys
+    native = ('jccbrain.actuator.win_executor.WinExecutor' if _sys.platform == 'win32'
+              else 'jccbrain.actuator.executor.MacExecutor')
+    monkeypatch.setattr(native, lambda *args: SimpleNamespace(preflight=lambda: ['缺少权限']))
     assert data(api.check_executor()) == {'window': '游戏窗口：未找到', 'calibrated': False, 'problems': ['缺少权限']}
 
 

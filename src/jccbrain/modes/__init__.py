@@ -2,11 +2,14 @@
 
 - AssistantMode  辅助大脑：只看不动，实时给建议
 - AutoRollMode   自动 D 牌：按目标卡自动刷新、买卡，到保留金币线或凑齐即停
-- AutopilotMode  全自动托管：从开局到结束由 AI 决策并执行
+- AutopilotMode  全自动托管：一局从开局打到结算，AI 决策并执行
+- AutoPlayMode   自动上分：在托管外面再套一层，结算后自己排队开下一局
 """
 from jccbrain.modes.base import Mode, ModeRunner, ModeSink
 from jccbrain.modes.assistant import AssistantMode
 from jccbrain.modes.autoroll import AutoRollMode, RollTarget
 from jccbrain.modes.autopilot import AutopilotMode
+from jccbrain.modes.autoplay import AutoPlayMode
 
-__all__ = ["Mode", "ModeRunner", "ModeSink", "AssistantMode", "AutoRollMode", "RollTarget", "AutopilotMode"]
+__all__ = ["Mode", "ModeRunner", "ModeSink", "AssistantMode", "AutoRollMode", "RollTarget",
+           "AutopilotMode", "AutoPlayMode"]

@@ -17,14 +17,29 @@ _user32.EnumWindows.argtypes = (_ENUM, wintypes.LPARAM)
 _user32.IsWindowVisible.argtypes = (wintypes.HWND,)
 _user32.IsIconic.argtypes = (wintypes.HWND,)
 _user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 _user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 _user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 _user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+_user32.GetCursorPos.restype = wintypes.BOOL
 _user32.GetForegroundWindow.restype = wintypes.HWND
 _user32.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
 _user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 _user32.SetThreadDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
 _user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+_user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+_user32.ShowWindow.restype = wintypes.BOOL
+_user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+_user32.SetForegroundWindow.restype = wintypes.BOOL
+_user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+_user32.BringWindowToTop.restype = wintypes.BOOL
+_user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+_user32.AttachThreadInput.restype = wintypes.BOOL
+_user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+_kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 _kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 _kernel32.OpenProcess.restype = wintypes.HANDLE
 _kernel32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
@@ -121,3 +136,66 @@ def client_crop(window: WindowInfo, frame_width: int, frame_height: int) -> tupl
         if 0 <= x <= frame_width - width and 0 <= y <= frame_height - height:
             return slice(y, y + height), slice(x, x + width)
     return None
+
+
+# ------------------------------------------------------------------ 鼠标 / 前台
+
+def cursor_position() -> tuple[float, float]:
+    """当前光标物理屏幕坐标。DPI 感知已切到物理像素，和 WindowInfo 同一坐标系。"""
+    point = wintypes.POINT()
+    with _physical_pixels():
+        if not _user32.GetCursorPos(ctypes.byref(point)):
+            return (0.0, 0.0)
+    return (float(point.x), float(point.y))
+
+
+def foreground_window() -> int:
+    return int(_user32.GetForegroundWindow() or 0)
+
+
+def is_foreground(hwnd: int) -> bool:
+    return foreground_window() == int(hwnd)
+
+
+def activate_window(hwnd: int) -> bool:
+    """把窗口切到前台。
+
+    SetForegroundWindow 受前台锁限制（只有「当前前台进程」或「刚收到用户输入的进程」才能调用）。
+    AttachThreadInput 把本线程挂到前台线程的输入队列上绕过这个限制；仍失败时补一次 ALT 轻敲，
+    这是 Windows 认可的解锁手势。
+    """
+    hwnd = int(hwnd)
+    if is_foreground(hwnd):
+        return True
+    with _physical_pixels():
+        if _user32.IsIconic(hwnd):
+            _user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+        fore = foreground_window()
+        fore_tid = _user32.GetWindowThreadProcessId(fore, None) if fore else 0
+        my_tid = _kernel32.GetCurrentThreadId()
+        attached = bool(fore_tid) and fore_tid != my_tid and bool(
+            _user32.AttachThreadInput(my_tid, fore_tid, True))
+        try:
+            _user32.BringWindowToTop(hwnd)
+            _user32.SetForegroundWindow(hwnd)
+            if not is_foreground(hwnd):
+                _tap_alt()
+                _user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                _user32.AttachThreadInput(my_tid, fore_tid, False)
+    return is_foreground(hwnd)
+
+
+_VK_MENU = 0x12
+_KEYEVENTF_KEYUP = 0x0002
+
+
+def _tap_alt() -> None:
+    _user32.keybd_event(_VK_MENU, 0, 0, 0)
+    _user32.keybd_event(_VK_MENU, 0, _KEYEVENTF_KEYUP, 0)
+
+
+def key_pressed(vk: int) -> bool:
+    """轮询式读键：比 RegisterHotKey 简单，且不需要消息循环（游戏窗口在前台也能读）。"""
+    return bool(_user32.GetAsyncKeyState(vk) & 0x8000)

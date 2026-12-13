@@ -88,6 +88,14 @@ class ActuatorSettings:
     jitter_px: float = 2.0
     max_actions_per_sec: float = 6.0
     failsafe_corner: bool = True          # 鼠标甩到屏幕左上角立即停止
+    humanize: bool = True                 # 缓动移动 / 随机落点 / 随机按压时长
+    require_foreground: bool = True       # 游戏不在前台时拒绝操作，避免点击漏到桌面
+    hover_settle_ms: int = 70             # 按下前在目标上停留的时间
+    profile: str = "auto"                 # 坐标布局：auto / pc_16_9 / android / mac_playcover
+    target: str = "auto"                  # 操作目标：auto / window（Windows 窗口）/ adb（安卓模拟器）
+    adb_path: str = ""                    # adb.exe 路径，空 = 自动找
+    serial: str = ""                      # 设备串号，空 = 自动挑第一个
+    tap_hold_ms: int = 60                 # 安卓点击的按住时长（同点短滑）
 
 
 @dataclass

@@ -62,7 +62,30 @@ class VisionProvider(ABC):
         self.stop()
 
 
-def create_provider(cfg: "VisionSettings", db=None, window_owner: str = "金铲铲") -> VisionProvider:
+def create_capture(settings) -> object:
+    """轻量取帧器，给「只要一帧画面」的场景用（模板匹配、标定截图）。
+
+    和 `create_provider` 的区别：不做任何识别，只把画面交出来。
+    三种实现都有 `grab() -> (img, info)` 和 `close()`，所以调用方不用分支。
+    """
+    a = settings.actuator
+    if getattr(a, "target", "auto") == "adb":
+        from jccbrain.vision.eye.adb_capture import AdbCapture
+
+        return AdbCapture(a.adb_path, a.serial)
+    from jccbrain.actuator.window import WindowLocator
+
+    if sys.platform == "win32":
+        from jccbrain.vision.eye.win_capture import WinWindowCapture
+
+        return WinWindowCapture(WindowLocator(a.window_owner), interval_ms=200)
+    from jccbrain.vision.eye.capture import WindowCapture
+
+    return WindowCapture(WindowLocator(a.window_owner))
+
+
+def create_provider(cfg: "VisionSettings", db=None, window_owner: str = "金铲铲",
+                    target: str = "auto", adb_path: str = "", serial: str = "") -> VisionProvider:
     """按设置创建视觉后端。db 用于 OCR 纠错词典（英雄名/羁绊名）。"""
     if cfg.backend == "replay":
         from pathlib import Path
@@ -71,6 +94,10 @@ def create_provider(cfg: "VisionSettings", db=None, window_owner: str = "金铲�
             return ImageReplayProvider(cfg.replay_file, cfg.replay_interval_ms / 1000, db=db, ocr=cfg.ocr)
         from jccbrain.vision.replay import ReplayProvider
         return ReplayProvider(cfg.replay_file, cfg.replay_interval_ms / 1000)
+    if target == "adb":
+        from jccbrain.vision.adb import AdbVisionProvider
+        return AdbVisionProvider(adb=adb_path, serial=serial,
+                                 min_interval_s=cfg.poll_interval_ms / 1000, db=db, ocr=cfg.ocr)
     if sys.platform == 'win32':
         from jccbrain.vision.pc import PcVisionProvider
         return PcVisionProvider(window_owner, db)

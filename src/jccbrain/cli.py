@@ -8,6 +8,7 @@ import sys
 import time
 
 from jccbrain import __version__
+from jccbrain.modes.base import ModeSink
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -272,7 +273,14 @@ def cmd_rolldown(args) -> int:
 
 
 # ---------------------------------------------------------------- 模式
-class _PrintSink:
+class _PrintSink(ModeSink):
+    """命令行版输出。
+
+    必须继承 `ModeSink`：模式会调用一堆回调（on_lock_changed / on_watch_changed /
+    on_mode_changed …），漏一个就是启动即崩——之前 `jcc autopilot` 就是这么挂的。
+    基类全部是空实现，这里只覆盖要打印的那几个。
+    """
+
     def __init__(self, show_advice: bool):
         self.show_advice = show_advice
         self._last = None
@@ -343,6 +351,62 @@ def cmd_autoroll(args) -> int:
     return _run_mode(ctx, mode)
 
 
+def cmd_label(args) -> int:
+    """按位置给单位标名字，写进图库，以后自动认。"""
+    from jccbrain.vision.base import create_provider
+
+    ctx = _ctx(args)
+    a = ctx.settings.actuator
+    vision = create_provider(ctx.settings.vision, ctx.db, a.window_owner,
+                             target=a.target, adb_path=a.adb_path, serial=a.serial)
+    vision.start()
+    try:
+        if not args.positions:
+            state = vision.read()
+            print(f"当前 {state.stage or '?'} {state.phase.value}｜"
+                  f"场上 {len(state.board)} 个、备战席 {len(state.bench)} 个")
+            print("\n用法：jcc label <位置>=<英雄名> …")
+            print("  位置写法：board:行,列（1~4 行 / 1~7 列，1 行=最前排）或 bench:格号（0~8）")
+            print("  例：jcc label board:1,4=凯南 bench:0=赛娜")
+            for u in state.board:
+                if u.x is not None:
+                    from jccbrain.actuator.layout import Layout
+                    r, c = Layout.load().nearest_hex(u.x, u.y)
+                    print(f"  场上 {r}行{c}列 → {u.name or '未识别'}{u.star}星")
+            for u in state.bench:
+                if u.slot is not None:
+                    print(f"  备战席第{u.slot + 1}格 → {u.name or '未识别'}{u.star}星")
+            return 0
+
+        from jccbrain.actuator.layout import Layout
+
+        lay = Layout.load()
+        bench: dict[int, str] = {}
+        board: list[dict] = []
+        for item in args.positions:
+            where, _, name = item.partition("=")
+            if not name:
+                print(f"格式不对：{item}（要写成 位置=名字）")
+                return 2
+            kind, _, coord = where.partition(":")
+            if kind == "bench":
+                bench[int(coord)] = name
+            elif kind == "board":
+                r, c = (int(v) for v in coord.split(","))
+                x, y = lay.hex_center(r, c)
+                board.append({"x": x, "y": y, "name": name})
+            else:
+                print(f"位置不认识：{where}")
+                return 2
+        done = vision.label_units(bench=bench, board=board)
+        for line in done:
+            print(" ", line)
+        print(f"\n已写入图库（{len(done)} 条）。之后再遇到同样的棋子会自动认出来。")
+        return 0
+    finally:
+        vision.stop()
+
+
 def cmd_autopilot(args) -> int:
     from jccbrain.modes import AutopilotMode
 
@@ -350,41 +414,172 @@ def cmd_autopilot(args) -> int:
     return _run_mode(ctx, AutopilotMode(ctx, _PrintSink(False)))
 
 
+def cmd_autoplay(args) -> int:
+    from jccbrain.modes import AutoPlayMode
+
+    ctx = _ctx(args)
+    mode = AutoPlayMode(ctx, _PrintSink(False), max_games=args.games,
+                        stop_after_losses=args.stop_after_losses)
+    return _run_mode(ctx, mode)
+
+
 # ---------------------------------------------------------------- 标定 / 设置
+VK_F8, VK_F9, VK_ESCAPE = 0x77, 0x78, 0x1B
+
+
+def _target_window_owner(settings) -> str:
+    """标定时要参照的窗口：安卓走模拟器窗口，本机走游戏窗口。"""
+    a = settings.actuator
+    if a.target == "adb":
+        return "MuMuNxDevice" if "MuMu" not in a.window_owner else a.window_owner
+    return a.window_owner
+
+
+def _wait_hotkey(prompt: str) -> tuple[float, float] | None:
+    """等用户把鼠标悬停好再按 F8 记录。返回 None 表示跳过，抛 KeyboardInterrupt 表示中止。
+
+    用 GetAsyncKeyState 轮询而不是 input()：按回车必须切回终端，鼠标一动就跑偏了。
+    """
+    from jccbrain.actuator.window import mouse_location
+    from jccbrain.actuator.win_window import key_pressed
+
+    print(prompt, end="", flush=True)
+    prev = {VK_F8: False, VK_F9: False, VK_ESCAPE: False}
+    while True:
+        for vk in prev:
+            now = key_pressed(vk)
+            if now and not prev[vk]:
+                if vk == VK_F8:
+                    print(" 已记录")
+                    return mouse_location()
+                if vk == VK_F9:
+                    print(" 已跳过")
+                    return None
+                print("\n已中止，未保存")
+                raise KeyboardInterrupt
+            prev[vk] = now
+        time.sleep(0.03)
+
+
+def _calibrate_points(what: str) -> list[tuple[str, str, str]]:
+    """(目标字段, 序号, 提示)。序号 '-' 表示标量字段。"""
+    board = [("r1c1", "-", "棋盘**最前排最左**格的中心"),
+             ("r1c7", "-", "棋盘**最前排最右**格的中心"),
+             ("r4c1", "-", "棋盘**最后排最左**格的中心"),
+             ("r4c7", "-", "棋盘**最后排最右**格的中心")]
+    buttons = [("refresh_button", "-", "刷新商店按钮"),
+               ("xp_button", "-", "购买经验按钮"),
+               ("lock_button", "-", "锁定/解锁商店按钮")]
+    bench = [("bench0", "-", "备战席**第 1 格**的中心"),
+             ("bench8", "-", "备战席**第 9 格**的中心")]
+    shop = [("shop_slots", str(i), f"商店**第 {i + 1} 格**卡片中心") for i in range(5)]
+    augment = [("augment_options", str(i), f"海克斯**第 {i + 1} 张**卡片中心") for i in range(3)]
+    return {"board": board, "buttons": buttons, "bench": bench,
+            "shop": shop, "augment": augment,
+            "layout": shop + buttons + augment + board + bench}[what]
+
+
 def cmd_calibrate(args) -> int:
     from jccbrain.actuator.window import WindowLocator, mouse_location
 
     ctx = _ctx(args)
-    win = WindowLocator(ctx.settings.actuator.window_owner).find(0)
+    if args.what == "shot":
+        return _calibrate_shot(ctx)
+
+    owner = _target_window_owner(ctx.settings)
+    win = WindowLocator(owner).find(0)
     if not win:
-        print("找不到游戏窗口")
+        print(f"找不到目标窗口（进程名包含「{owner}」）。"
+              + ("先启动模拟器。" if ctx.settings.actuator.target == "adb"
+                 else "先把游戏开到窗口模式并停在一局对局里。"))
         return 1
     lay = ctx.layout
-    points = {
-        "board": [("r1c1", "棋盘最前排最左格"), ("r1c7", "棋盘最前排最右格"),
-                  ("r4c1", "棋盘最后排最左格"), ("r4c7", "棋盘最后排最右格")],
-        "buttons": [("refresh_button", "刷新按钮"), ("xp_button", "购买经验按钮"), ("lock_button", "锁定商店按钮")],
-        "bench": [("bench0", "备战席第 1 格"), ("bench8", "备战席第 9 格")],
-    }[args.what]
-    print(f"游戏窗口 {win.width:.0f}×{win.height:.0f} @ ({win.x:.0f},{win.y:.0f})。"
-          "把鼠标移到提示的位置中心后按回车（不要点击）。")
-    got = {}
-    for key, label in points:
-        input(f"→ {label}：")
-        rx, ry = win.to_relative(*mouse_location())
-        got[key] = (round(rx, 4), round(ry, 4))
-        print(f"   {key} = {got[key]}")
-    if args.what == "board":
-        lay.board_corners = got
+    print(f"游戏窗口 {int(win.width)}×{int(win.height)} @ ({int(win.x)},{int(win.y)})，"
+          f"当前基准布局：{lay.profile}")
+    print("操作：把鼠标悬停在提示的位置上（不要点击），按 F8 记录；F9 跳过这一项；ESC 中止。")
+    print("提示：游戏窗口要可见且没被别的窗口盖住。\n")
+
+    got: dict[str, object] = {}
+    list_fields = {"shop_slots": [], "augment_options": []}
+    try:
+        for field, idx, label in _calibrate_points(args.what):
+            if args.what == "board" and idx == "-" and field in ("r1c1", "r1c7"):
+                print("（先随便拖一个棋子到棋盘上，好确认格子边界）")
+            pt = _wait_hotkey(f"→ {label}：")
+            if pt is None:
+                continue
+            rx, ry = win.to_relative(*pt)
+            rx, ry = round(rx, 4), round(ry, 4)
+            print(f"   {field}{'' if idx == '-' else '[' + idx + ']'} = ({rx}, {ry})")
+            if idx == "-":
+                got[field] = (rx, ry)
+            else:
+                list_fields[field].append((int(idx), (rx, ry)))
+    except KeyboardInterrupt:
+        return 130
+
+    for field, items in list_fields.items():
+        if not items:
+            continue
+        base = list(getattr(lay, field))
+        for i, pt in items:
+            while len(base) <= i:
+                base.append(pt)
+            base[i] = pt
+        setattr(lay, field, base)
+
+    if args.what in ("board", "layout") and {"r1c1", "r1c7", "r4c1", "r4c7"} <= got.keys():
+        lay.board_corners = {k: got[k] for k in ("r1c1", "r1c7", "r4c1", "r4c7")}
         lay.board_calibrated = True
-    elif args.what == "buttons":
-        for k, v in got.items():
-            setattr(lay, k, v)
-    else:
+    for k in ("refresh_button", "xp_button", "lock_button"):
+        if k in got:
+            setattr(lay, k, got[k])
+    if "bench0" in got and "bench8" in got:
         lay.bench_x0, lay.bench_y = got["bench0"]
         lay.bench_step = round((got["bench8"][0] - got["bench0"][0]) / 8, 4)
+    if not lay.board_calibrated:
+        print("\n注意：棋盘四角还没标全，托管会拒绝操作。补跑 `jcc calibrate board`。")
     lay.save()
-    print("已保存到 var/layout.json")
+    print(f"\n已保存到 {lay_path()}（基准 {lay.profile}）")
+    if lay.board_calibrated:
+        print("棋盘格心示例：r1c4 =", tuple(round(v, 4) for v in lay.hex_center(1, 4)))
+    return 0
+
+
+def lay_path():
+    from jccbrain.core import paths
+
+    return paths.var_dir() / "layout.json"
+
+
+def _calibrate_shot(ctx) -> int:
+    """把当前一帧存成 PNG，用来抠大厅/结算按钮模板。"""
+    import cv2
+
+    from jccbrain.core import paths
+    from jccbrain.vision.base import create_capture
+    from jccbrain.vision.eye.capture import CaptureError
+
+    out_dir = paths.var_dir() / "templates"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cap = create_capture(ctx.settings)
+    try:
+        frame, win = cap.grab()
+    except CaptureError as e:
+        print(f"没取到画面：{e}")
+        return 1
+    finally:
+        cap.close()
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = out_dir / f"shot-{stamp}.png"
+    # 视觉管道全程用 BGR（和 cv2.COLOR_BGR2GRAY 一致），这里原样落盘即可
+    cv2.imwrite(str(path), frame)
+    # 记下截图时的客户区宽度：窗口以后被缩放时，模板要按这个比例缩放才认得出来
+    (out_dir / "_ref.json").write_text(
+        json.dumps({"width": int(frame.shape[1]), "height": int(frame.shape[0])}), encoding="utf-8")
+    print(f"已保存 {path}（{frame.shape[1]}×{frame.shape[0]}，窗口 {win.owner}）")
+    print("把要识别的按钮从这张图里裁出来，存成同目录的 start.png / again.png（可选 confirm.png）。")
+    print("裁紧一点、别带太多背景，模板会自动加载，不用再生成索引。")
     return 0
 
 
@@ -418,6 +613,100 @@ def cmd_config(args) -> int:
     s.save()
     print(f"{args.key} = {value!r}")
     return 0
+
+
+def cmd_doctor(args) -> int:
+    """一键体检：把「能不能真的开始打」这条链从头到尾过一遍。
+
+    每一项都实测，不是读配置：设备连得上吗、分辨率对不对、能不能截到帧、
+    视觉读出来的金币/等级/商店合不合理、执行器自检过不过。
+    进对局之后先跑这个，全绿了再 `autopilot --live`。
+    """
+    from dataclasses import replace
+
+    from jccbrain.actuator.executor import create_executor
+
+    ctx = _ctx(args)
+    a = ctx.settings.actuator
+    lay = ctx.layout
+    fails: list[str] = []
+    warns: list[str] = []
+
+    def section(title: str) -> None:
+        print(f"\n── {title} " + "─" * max(0, 46 - len(title)))
+
+    try:
+        section("操作目标")
+        print(f"  target      = {a.target}")
+        print(f"  坐标布局    = {lay.profile}"
+              f"（标定={lay.board_calibrated} 拟合={lay.layout_fit}）")
+        if not (lay.board_calibrated or lay.layout_fit):
+            fails.append("棋盘坐标既没标定也没有同分辨率拟合，托管会拒绝操作")
+
+        if a.target == "adb":
+            section("安卓设备")
+            from jccbrain.vision.eye.adb_capture import AdbClient
+
+            try:
+                client = AdbClient(a.adb_path, a.serial)
+                serial = client.ensure_device()
+                print(f"  串号        = {serial}")
+                print(f"  adb         = {client.adb}")
+                wm = client.screen_size()
+                print(f"  wm size     = {wm[0]}×{wm[1]}（横屏时会报竖屏，仅供参考）")
+            except Exception as e:  # noqa: BLE001
+                fails.append(f"连不上安卓设备：{e}")
+                serial = ""
+
+        section("取帧 + 识别")
+        try:
+            t0 = time.perf_counter()
+            ctx.vision.start()
+            st = ctx.vision.read()
+            ms = st.raw.get("_ms", {})
+            print(f"  取帧 {ms.get('capture', '?')} ms ｜ 识别 {ms.get('read', '?')} ms"
+                  f" ｜ OCR 格 {ms.get('ocr_cells', '?')} ｜ 总 {int((time.perf_counter()-t0)*1000)} ms")
+            print(f"  phase={st.phase.value} stage={st.stage} 金币={st.gold} 等级={st.level}")
+            print(f"  商店={st.shop_names}")
+            print(f"  棋盘 {len(st.board)} 个单位 ｜ 备战席 {len(st.bench)} 个")
+            if st.phase.value in ("unknown", "ended"):
+                warns.append(f"当前画面识别为 {st.phase.value}：不在对局里，或画面不是棋盘")
+            elif st.gold is None or st.level is None:
+                fails.append("读不到金币/等级：识别区域可能和当前分辨率对不上")
+            elif not st.shop_open:
+                warns.append("商店没打开（战斗阶段或还没进准备期）")
+        except Exception as e:  # noqa: BLE001
+            fails.append(f"取帧/识别失败：{e}")
+
+        section("执行器自检")
+        try:
+            ex = create_executor(replace(a, dry_run=False), lay, ctx.guard, ctx.locator)
+            problems = ex.preflight()
+            print(f"  {type(ex).__name__}")
+            for p in problems:
+                print(f"  ✗ {p}")
+            fails += problems
+            if not problems:
+                print("  ✓ 无问题")
+        except Exception as e:  # noqa: BLE001
+            fails.append(f"执行器构造失败：{e}")
+
+        section("结论")
+        for w in warns:
+            print(f"  ! {w}")
+        if fails:
+            for f in fails:
+                print(f"  ✗ {f}")
+            print("\n还不能开打，先解决上面标 ✗ 的。")
+            return 1
+        if warns:
+            # 链路本身是通的，只是画面不在对局里——不能顺着说「可以开打」
+            print("  ✓ 链路正常。等进到对局棋盘上再跑一次，确认金币/等级/商店都读得出来，再开 live。")
+            return 0
+        print("  ✓ 全链路正常，可以 `autopilot --live` 了")
+        return 0
+    finally:
+        ctx.close()
 
 
 def cmd_vision(args) -> int:
@@ -586,13 +875,25 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--replay")
     s.set_defaults(func=cmd_autoroll)
 
-    s = sub.add_parser("autopilot", help="全自动托管")
+    s = sub.add_parser("label", help="按位置标注棋子身份：jcc label board:1,4=凯南 bench:0=赛娜")
+    s.add_argument("positions", nargs="*", help="位置=名字；不带参数则列出当前单位和位置")
+    s.set_defaults(func=cmd_label)
+
+    s = sub.add_parser("autopilot", help="全自动托管（只打一局）")
     s.add_argument("--live", action="store_true", help="真实操作（否则演练）")
     s.add_argument("--replay")
     s.set_defaults(func=cmd_autopilot)
 
-    s = sub.add_parser("calibrate", help="坐标标定（鼠标指位置 + 回车）")
-    s.add_argument("what", choices=["board", "buttons", "bench"])
+    s = sub.add_parser("autoplay", help="自动上分：结算后自动排队开下一局")
+    s.add_argument("--games", type=int, default=None, help="最多打几局（默认不限）")
+    s.add_argument("--stop-after-losses", type=int, default=3,
+                   help="连败几局（第5名及以后算败）自动停；0=不按连败停")
+    s.add_argument("--live", action="store_true", help="真实操作（否则演练）")
+    s.set_defaults(func=cmd_autoplay)
+
+    s = sub.add_parser("calibrate", help="坐标标定：鼠标悬停到目标上按 F8 记录（F9 跳过 / ESC 中止）")
+    s.add_argument("what", choices=["layout", "board", "buttons", "bench", "shop", "augment", "shot"],
+                   help="layout=全流程一次点完；shot=存一帧截图用来抠按钮模板")
     s.set_defaults(func=cmd_calibrate)
 
     s = sub.add_parser("config", help="查看/修改设置：jcc config set llm.model deepseek-chat")
@@ -606,6 +907,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name", nargs="?", help="preset 的档位名，省略则列出全部")
     s.add_argument("--replay", help="ask 时用回放代替实时画面")
     s.set_defaults(func=cmd_llm)
+
+    s = sub.add_parser("doctor", help="一键体检：设备 / 取帧 / 识别 / 执行器，全绿了再开打")
+    s.set_defaults(func=cmd_doctor)
 
     s = sub.add_parser("vision", help="视觉模块：status / read / file 截图…")
     s.add_argument("action", choices=["status", "read", "file"])

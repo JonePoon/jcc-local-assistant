@@ -60,12 +60,17 @@ class PyEyeProvider(VisionProvider):
         self._augment_diagnostics = None
         self._augment_diagnostics_failed = False
 
+    def _make_capture(self):
+        """取帧后端。子类（比如 ADB 安卓模拟器）覆盖这个方法就能换掉画面来源。"""
+        from jccbrain.actuator.window import WindowLocator
+        from jccbrain.vision.eye.capture import WindowCapture
+
+        return WindowCapture(WindowLocator(self.window_owner))
+
     def start(self) -> None:
         with self._lock:
             if self._reader is not None and self._capture is not None:
                 return
-            from jccbrain.actuator.window import WindowLocator
-            from jccbrain.vision.eye.capture import WindowCapture
             reader = self._reader or build_reader(self.db, self.gallery_dir, self.ocr)
             if items := getattr(reader, "items", None):
                 items.catalog.prepare()
@@ -74,7 +79,7 @@ class PyEyeProvider(VisionProvider):
             warmup = getattr(reader.ocr, "warmup", None)
             if warmup:
                 warmup()
-            self._capture = WindowCapture(WindowLocator(self.window_owner))
+            self._capture = self._make_capture()
             self._reader = reader
 
     def read(self, fresh: bool = True) -> GameState:

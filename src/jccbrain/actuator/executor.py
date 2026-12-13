@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import random
+import sys
 import time
 from abc import ABC, abstractmethod
 from typing import Callable
@@ -211,7 +212,20 @@ class MacExecutor(Executor):
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
 
-def create_executor(cfg: ActuatorSettings, layout: Layout, guard: SafetyGuard) -> Executor:
+def create_executor(cfg: ActuatorSettings, layout: Layout, guard: SafetyGuard,
+                    locator: WindowLocator | None = None) -> Executor:
+    """按目标挑执行器。演练模式永远优先，和平台无关。
+
+    `target`：adb = 安卓模拟器（ADB 输入）；auto/window = 本机窗口（Windows SendInput / macOS Quartz）。
+    """
     if cfg.dry_run:
         return DryRunExecutor(layout, guard)
+    if getattr(cfg, 'target', 'auto') == 'adb':
+        from jccbrain.actuator.adb_executor import AdbExecutor
+
+        return AdbExecutor(layout, guard, cfg)
+    if sys.platform == 'win32':
+        from jccbrain.actuator.win_executor import WinExecutor
+
+        return WinExecutor(layout, guard, cfg, locator)
     return MacExecutor(layout, guard, cfg)

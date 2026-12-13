@@ -77,6 +77,10 @@ class WindowLocator:
         info = self.find(0)
         if not info:
             return False
+        if sys.platform == 'win32':
+            from jccbrain.actuator.win_window import activate_window
+
+            return activate_window(info.window_id)
         from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
 
         app = NSRunningApplication.runningApplicationWithProcessIdentifier_(info.pid)
@@ -104,6 +108,10 @@ def accessibility_trusted() -> bool:
 
 
 def mouse_location() -> tuple[float, float]:
+    if sys.platform == 'win32':
+        from jccbrain.actuator.win_window import cursor_position
+
+        return cursor_position()
     import Quartz
 
     p = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))

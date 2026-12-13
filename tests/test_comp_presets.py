@@ -14,7 +14,7 @@ from jccbrain.core import comp_presets
 from jccbrain.core.models import GameState, Phase, Unit
 from jccbrain.core.settings import Settings
 from jccbrain.data.models import Guide
-from jccbrain.engine.comps import CompMatcher, _strength
+from jccbrain.engine.comps import CompMatcher, _strength, adjusted_placement
 from jccbrain.engine.llm import LLMReply, build_context
 from jccbrain.modes.assistant import AssistantMode
 from jccbrain.modes.autopilot import AutopilotMode
@@ -254,8 +254,25 @@ def test_other_modes_manual_roll_and_complete_data_scope_are_unchanged(presets):
 
 @pytest.mark.parametrize('avg,expected', [(None,.5),(3.0,1),(3.5,1),(4.5,.5),(5.5,0),(6.,0)])
 def test_strength_uses_only_stats_and_neutral_missing(presets, avg, expected):
+    # 大样本（>5000）时样本量收缩几乎不改变均名，仍是原来的线性映射；
+    # tier 评级一律不参与。
     ctx,_=presets
-    for tier in ['S','A','B','C','D',None]:assert _strength(replace(ctx.db.comps['A'],tier=tier,avg_placement=avg))==expected
+    for tier in ['S','A','B','C','D',None]:
+        assert _strength(replace(ctx.db.comps['A'],tier=tier,avg_placement=avg))==pytest.approx(expected,abs=.03)
+
+
+def test_small_sample_placement_is_shrunk_toward_neutral(presets):
+    """几十样本的漂亮均名不可信：收缩后要明显回落到中性附近，不能压过可信阵容。"""
+    ctx,_=presets
+    base=ctx.db.comps['A']
+    lucky=replace(base,avg_placement=2.6,sample_count=30)      # 小样本运气好
+    solid=replace(base,avg_placement=4.1,sample_count=6000)    # 大样本稳健
+    assert adjusted_placement(lucky)>adjusted_placement(solid)
+    assert _strength(lucky)<_strength(solid)
+    # 大样本几乎不被拉动
+    assert adjusted_placement(solid)==pytest.approx(4.1,abs=.05)
+    # 零样本按中性处理，而不是当成完美均名
+    assert adjusted_placement(replace(base,avg_placement=1.0,sample_count=0))==4.5
 
 
 def test_tier_and_input_order_never_affect_rank_or_llm_reason(presets):

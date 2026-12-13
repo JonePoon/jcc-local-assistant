@@ -77,6 +77,22 @@ class PickAugment:
 
 
 @dataclass(frozen=True)
+class EquipItem:
+    """把装备栏第 index 件拖到棋盘/备战席上的某个单位。
+
+    拖拽终点用「格子」而不是像素：单位可能已经走位，执行器在落地前会重新算格心。
+    """
+    index: int                     # 装备栏序号（state.item_bench 的下标）
+    row: int | None = None         # 目标在棋盘上的行 1~4
+    col: int | None = None         # 目标在棋盘上的列 1~7
+    bench_slot: int | None = None  # 或者备战席格号 0~8
+
+    def describe(self) -> str:
+        where = f"棋盘{self.row}行{self.col}列" if self.row else f"备战席第{(self.bench_slot or 0) + 1}格"
+        return f"装备栏第{self.index + 1}件 → {where}"
+
+
+@dataclass(frozen=True)
 class Wait:
     seconds: float
 
@@ -101,4 +117,5 @@ class RestoreMouse:
         return f"恢复鼠标到 {self.screen_point}"
 
 
-Action = Union[BuyShop, Reroll, BuyXP, ToggleLock, SellBench, BenchToBoard, BoardToBench, MoveBoard, PickAugment, Wait, ClickPoint, RestoreMouse]
+Action = Union[BuyShop, Reroll, BuyXP, ToggleLock, SellBench, BenchToBoard, BoardToBench, MoveBoard,
+               PickAugment, EquipItem, Wait, ClickPoint, RestoreMouse]

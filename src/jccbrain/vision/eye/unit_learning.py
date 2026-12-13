@@ -90,7 +90,13 @@ class UnitLearningStore:
 
     @contextlib.contextmanager
     def locked(self):
-        import fcntl
+        # Windows 没有 fcntl；文件锁只是防多进程写坏，退化时靠线程锁 + 原子替换。
+        try:
+            import fcntl
+        except ImportError:
+            with self._thread_lock:
+                yield
+            return
         with self._thread_lock, (self.root / '.lock').open('rb' if self.read_only else 'a+b') as stream:
             fcntl.flock(stream, fcntl.LOCK_SH if self.read_only else fcntl.LOCK_EX)
             try:

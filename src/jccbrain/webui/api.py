@@ -1352,11 +1352,15 @@ class Api:
 
     @expose
     def check_executor(self):
-        from jccbrain.actuator.executor import MacExecutor
+        from dataclasses import replace
+
+        from jccbrain.actuator.executor import create_executor
 
         with self._lock:
             ctx = self._ctx
-            executor = MacExecutor(ctx.layout, ctx.guard, ctx.settings.actuator, ctx.locator)
+            # 这个检查要回答「真开起来能不能动」，所以强制走本机原生执行器，忽略演练开关
+            executor = create_executor(replace(ctx.settings.actuator, dry_run=False),
+                                       ctx.layout, ctx.guard, ctx.locator)
             problems = executor.preflight()
             win = ctx.locator.find(0)
             info = f'游戏窗口：{win.width:.0f}×{win.height:.0f} @ ({win.x:.0f}, {win.y:.0f})' if win else '游戏窗口：未找到'

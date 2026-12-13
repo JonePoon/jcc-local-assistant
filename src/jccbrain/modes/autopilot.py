@@ -31,6 +31,7 @@ class AutopilotMode(Mode):
         self._can_resume = False
         self._read_serial = 0
         self._observed_serial = -1
+        self.last_placement: int | None = None
 
     def read(self, fresh=True):
         st = self.ctx.vision.read(fresh)
@@ -125,12 +126,14 @@ class AutopilotMode(Mode):
     def loop(self) -> str:
         last_sig = None
         repeats = 0
+        self.last_placement = None
         try:
             while not self.stopped:
                 st = self.read()
                 if self.stopped:
                     break
                 if st.phase == Phase.ENDED:
+                    self.last_placement = st.placement
                     return f"对局结束：第 {st.placement or '?'} 名"
                 adv = self.advise(st)
                 if self._observe_augments(st):

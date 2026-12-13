@@ -160,8 +160,27 @@ class CompMatcher:
         return CompMatch(comp, score, fit, owned_h, missing, [h.name for h in in_shop], why)
 
 
-def _strength(comp: Comp) -> float:
-    """仅按均名：3.5→1、5.5→0，缺统计统一中性0.5。"""
+# 均名向中性值收缩的先验强度（等效样本数）。
+# dataj 的样本是「有人主动玩这套」的局，天然带选择偏差：几十样本的阵容偶尔均名 2.x，
+# 那多半是几个高手顺手打出来的，不是真实强度。487 样本以上基本不受影响，
+# 27/63/85 这种小样本会被拉回 4.5 附近，不再靠运气挤到榜首。
+PRIOR_PLACEMENT = 4.5
+PRIOR_SAMPLES = 300.0
+
+
+def adjusted_placement(comp: Comp) -> float | None:
+    """均名做样本量收缩；没有统计时返回 None。"""
     if comp.avg_placement is None:
+        return None
+    n = max(0, comp.sample_count or 0)
+    if not n:
+        return PRIOR_PLACEMENT
+    return (comp.avg_placement * n + PRIOR_PLACEMENT * PRIOR_SAMPLES) / (n + PRIOR_SAMPLES)
+
+
+def _strength(comp: Comp) -> float:
+    """按收缩后的均名：3.5→1、5.5→0，缺统计统一中性0.5。"""
+    avg = adjusted_placement(comp)
+    if avg is None:
         return 0.5
-    return max(0.0, min(1.0, (5.5 - comp.avg_placement) / 2.0))
+    return max(0.0, min(1.0, (5.5 - avg) / 2.0))
