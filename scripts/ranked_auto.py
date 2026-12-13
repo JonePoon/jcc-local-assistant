@@ -51,6 +51,8 @@ LEVEL_TARGET = {1: 4, 2: 5, 3: 6, 4: 7, 5: 8, 6: 9}
 EXIT_NOW = (0.398, 0.884)
 # 「对局已找到」弹窗的「接受」按钮（实测中心 884,782）
 ACCEPT_MATCH = (0.498, 0.688)
+# 「全场最佳」结算页的「下一步」（实测中心 1497,1049）
+NEXT_STEP = (0.844, 0.923)
 
 CAROUSEL_SPOTS = [
     (0.497, 0.293),   # 上
@@ -133,6 +135,8 @@ class RankedBot:
             return 'placed'
         # 「对局已找到」只在没进局时判；进了局画面里也有青色块会误命中。
         # 对局内的特征是「能读出 stage」——弹窗时 stage 恒为 None。
+        if self._has_next_step(img):
+            return 'next_step'
         if self._has_accept(img) and not self._in_match_now():
             return 'accept'
         if self.templates.match(img, 'start'):
@@ -170,6 +174,26 @@ class RankedBot:
         except Exception:  # noqa: BLE001
             return False
         return bool(st.stage)
+
+    @staticmethod
+    def _has_next_step(img) -> bool:
+        """「全场最佳」结算页：右下角一块青色描边按钮（实测 1497,1049 219×70）。"""
+        h, w = img.shape[:2]
+        roi = img[int(.85 * h):int(.98 * h), int(.75 * w):int(.99 * w)]
+        if not roi.size:
+            return False
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (85, 120, 120), (115, 255, 255))
+        count, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+        for i in range(1, count):
+            _, _, bw, bh, area = stats[i]
+            if area >= 1800 and bw >= 180 and 45 <= bh <= 100:
+                return True
+        return False
+
+    def click_next_step(self) -> None:
+        log('「全场最佳」→ 点下一步')
+        self.tap(NEXT_STEP)
 
     @staticmethod
     def _has_accept(img) -> bool:
@@ -406,6 +430,9 @@ class RankedBot:
                 if state == 'lobby':
                     if not self.enter_from_lobby():
                         time.sleep(2)
+                elif state == 'next_step':
+                    self.click_next_step()
+                    time.sleep(2)
                 elif state == 'accept':
                     self.click_accept()
                     time.sleep(1.5)
